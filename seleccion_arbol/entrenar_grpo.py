@@ -15,6 +15,7 @@
 #   uv run entrenar_grpo.py                                              todo con los valores por defecto
 #   uv run entrenar_grpo.py --salida resultados/grpo_prueba --pasos 2 --problemas 2
 #   uv run entrenar_grpo.py --sin-sft --salida resultados/09_grpo_ministral_base ...   desde el modelo base
+#   uv run entrenar_grpo.py --curriculo ...   elige los niveles de cada paso por aprendibilidad (ver pesos_curriculo)
 # Si en la carpeta de salida ya hay checkpoints, retoma desde el último (útil si Slurm corta el trabajo).
 #
 # Cada paso:
@@ -42,6 +43,7 @@ import random
 import shutil
 import statistics
 import time
+from collections import Counter
 from pathlib import Path
 
 from entrenar_sft import MODULOS_LORA
@@ -55,6 +57,7 @@ COLUMNAS_RECOMPENSAS = ["paso", "id", "nivel", "generacion", "recompensa", "opti
 COLUMNAS_METRICAS = [
     "paso", "nivel", "respuestas", "recompensa_media", "recompensa_desviacion", "recompensa_min", "recompensa_max",
     "optimas", "cortadas", "tokens_medios", "grupos", "grupos_con_senal", "tasa", "norma_gradiente", "segundos",
+    "peso_curriculo",
 ]
 
 
@@ -88,6 +91,13 @@ def leer_argumentos() -> argparse.Namespace:
     parser.add_argument("--pasos-guardado", type=int, default=20, help="cada cuántos pasos se guarda un checkpoint")
     parser.add_argument("--checkpoints-maximos", type=int, default=3, help="se borran los más antiguos")
     parser.add_argument("--semilla", type=int, default=0)
+    # Sin --curriculo, cada paso toma problemas al azar de todos los niveles (mezcla uniforme).
+    parser.add_argument("--curriculo", action="store_true",
+                        help="elige los niveles de cada paso según su aprendibilidad p(1 - p); ver pesos_curriculo")
+    parser.add_argument("--curriculo-alfa", type=float, default=0.2,
+                        help="peso del último paso en la media móvil de la tasa de óptimas de cada nivel")
+    parser.add_argument("--curriculo-mezcla", type=float, default=0.2,
+                        help="fracción del lote que se reparte en forma uniforme entre los niveles")
     return parser.parse_args()
 
 
@@ -100,9 +110,34 @@ def cargar_problemas(ruta: str, niveles: list[int]) -> list[dict]:
     return elegidos
 
 
-def problemas_del_paso(problemas: list[dict], paso: int, cantidad: int, semilla: int) -> list[dict]:
-    # La muestra depende solo del paso: al retomar, los pasos siguientes usan los mismos problemas que sin el corte.
-    return random.Random(f"{semilla}-{paso}").sample(problemas, cantidad)
+def problemas_del_paso(problemas: list[dict], paso: int, cantidad: int, semilla: int,
+                       pesos: dict[int, float] | None = None) -> list[dict]:
+    # La muestra depende solo del paso (y, con currículo, de las métricas anteriores, que se conservan al retomar):
+    # al retomar, los pasos siguientes usan los mismos problemas que sin el corte.
+    azar = random.Random(f"{semilla}-{paso}")
+    if pesos is None:  # Mezcla uniforme, igual que las corridas 08 y 09
+        return azar.sample(problemas, cantidad)
+    niveles = sorted(pesos)
+    cuantos = Counter(azar.choices(niveles, weights=[pesos[n] for n in niveles], k=cantidad))
+    return [p for n in niveles for p in azar.sample([p for p in problemas if p["nivel"] == n], cuantos[n])]
+
+
+def pesos_curriculo(metricas: list[dict], niveles: list[int], alfa: float, mezcla: float) -> dict[int, float]:
+    # Currículo por aprendibilidad (Foster y Foerster, 2025): un nivel con tasa de óptimas p recibe un peso
+    # proporcional a p(1 - p). Así se eligen más los niveles que el modelo resuelve "a veces", cuyos grupos
+    # tienen recompensas distintas y aportan gradiente, y menos los que siempre o nunca resuelve.
+    # p es una media móvil exponencial de la fracción de óptimas de cada nivel en los pasos anteriores; parte
+    # en 0,5, así que el primer paso es uniforme. `mezcla` reparte una parte del lote en forma uniforme: así
+    # ningún nivel deja de muestrearse y su p sigue al día.
+    tasa = {n: 0.5 for n in niveles}
+    for fila in metricas:  # En orden de paso; las filas leídas del CSV al retomar traen texto
+        if str(fila["nivel"]) != "todos" and int(fila["nivel"]) in tasa:
+            nivel = int(fila["nivel"])
+            tasa[nivel] += alfa * (float(fila["optimas"]) - tasa[nivel])
+    aprendibilidad = {n: p * (1 - p) for n, p in tasa.items()}
+    total = sum(aprendibilidad.values())
+    return {n: (1 - mezcla) * (a / total if total > 0 else 1 / len(niveles)) + mezcla / len(niveles)
+            for n, a in aprendibilidad.items()}
 
 
 def ventajas(recompensas: list[float], generaciones: int) -> list[float]:
@@ -127,6 +162,14 @@ def recortar(ids: list[int], fin: set[int]) -> tuple[list[int], bool]:
     return ids, False
 
 
+def fines_de_secuencia(tokenizador, modelo) -> set[int]:
+    # Los tokens con que el modelo termina una respuesta: el del tokenizador y los de generation_config.
+    fin = {tokenizador.eos_token_id}
+    eos = modelo.generation_config.eos_token_id
+    fin.update(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    return fin
+
+
 def tasa_del_paso(paso: int, tasa: float, calentamiento: int) -> float:
     return tasa * min(1.0, (paso + 1) / calentamiento) if calentamiento > 0 else tasa
 
@@ -148,8 +191,9 @@ def filas_recompensas(paso: int, grupos: list[dict]) -> list[dict]:
     ]
 
 
-def filas_metricas(paso: int, grupos: list[dict], tasa: float, norma: float, segundos: float) -> list[dict]:
-    # Una fila por nivel, más una con todos los niveles juntos.
+def filas_metricas(paso: int, grupos: list[dict], tasa: float, norma: float, segundos: float,
+                   pesos: dict[int, float] | None) -> list[dict]:
+    # Una fila por nivel, más una con todos los niveles juntos. peso_curriculo queda vacío sin currículo.
     conjuntos = [(nivel, [g for g in grupos if g["nivel"] == nivel]) for nivel in sorted({g["nivel"] for g in grupos})]
     filas = []
     for nivel, propios in conjuntos + [("todos", grupos)]:
@@ -170,6 +214,7 @@ def filas_metricas(paso: int, grupos: list[dict], tasa: float, norma: float, seg
             "tasa": tasa,
             "norma_gradiente": norma,
             "segundos": round(segundos, 1),
+            "peso_curriculo": pesos[nivel] if pesos and nivel != "todos" else "",
         })
     return filas
 
@@ -350,9 +395,7 @@ def main() -> None:
         modelo = PeftModel.from_pretrained(modelo, argumentos.sft).merge_and_unload()
     modelo.config.use_cache = False
     modelo.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    fin = {tokenizador.eos_token_id}
-    eos = modelo.generation_config.eos_token_id
-    fin.update(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    fin = fines_de_secuencia(tokenizador, modelo)
     relleno = tokenizador.pad_token_id if tokenizador.pad_token_id is not None else tokenizador.eos_token_id
 
     if ultimo:
@@ -391,7 +434,9 @@ def main() -> None:
         for grupo in optimizador.param_groups:
             grupo["lr"] = tasa
 
-        lote = problemas_del_paso(problemas, paso, argumentos.problemas, argumentos.semilla)
+        pesos = (pesos_curriculo(metricas, argumentos.niveles, argumentos.curriculo_alfa, argumentos.curriculo_mezcla)
+                 if argumentos.curriculo else None)
+        lote = problemas_del_paso(problemas, paso, argumentos.problemas, argumentos.semilla, pesos)
         prompts = [list(tokenizar_prompt(tokenizador, p["prompt"], razonar=True)["input_ids"]) for p in lote]
         respuestas = generar(modelo, prompts, argumentos, relleno, fin, dispositivo)
 
@@ -418,7 +463,7 @@ def main() -> None:
                           argumentos, relleno, dispositivo)
 
         # norma_gradiente vacía en el CSV: ningún grupo tuvo señal y el paso no actualizó el modelo.
-        nuevas = filas_metricas(paso, grupos, tasa, "" if norma is None else norma, time.time() - comienzo)
+        nuevas = filas_metricas(paso, grupos, tasa, "" if norma is None else norma, time.time() - comienzo, pesos)
         metricas += nuevas
         agregar_csv(ruta_recompensas, COLUMNAS_RECOMPENSAS, filas_recompensas(paso, grupos))
         agregar_csv(ruta_metricas, COLUMNAS_METRICAS, nuevas)
