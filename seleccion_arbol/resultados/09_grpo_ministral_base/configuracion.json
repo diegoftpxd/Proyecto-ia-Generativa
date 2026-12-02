@@ -1,0 +1,27 @@
+{
+  "modelo": "mistralai/Ministral-3-3B-Reasoning-2512",
+  "sft": null,
+  "datos": "datos/entrenamiento.jsonl",
+  "niveles": [
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "salida": "resultados/09_grpo_ministral_base",
+  "pasos": 300,
+  "problemas": 16,
+  "generaciones": 8,
+  "lote_generacion": 64,
+  "tokens": 3400,
+  "temperatura": 1.0,
+  "tasa": 1e-05,
+  "calentamiento": 10,
+  "beta": 0.0,
+  "micro_lote": 2,
+  "rango_lora": 64,
+  "pasos_guardado": 20,
+  "checkpoints_maximos": 3,
+  "semilla": 0
+}
