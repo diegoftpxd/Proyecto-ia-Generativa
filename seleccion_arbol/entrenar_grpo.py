@@ -93,11 +93,16 @@ def leer_argumentos() -> argparse.Namespace:
     parser.add_argument("--semilla", type=int, default=0)
     # Sin --curriculo, cada paso toma problemas al azar de todos los niveles (mezcla uniforme).
     parser.add_argument("--curriculo", action="store_true",
-                        help="elige los niveles de cada paso según su aprendibilidad p(1 - p); ver pesos_curriculo")
+                        help="elige los niveles de cada paso según su aprendibilidad; ver pesos_curriculo")
+    # optimas: peso p(1 - p) con p la tasa de óptimas (v1, corrida 10). senal: peso proporcional a la fracción de
+    # grupos con recompensas distintas, que son los que dan gradiente (v2). El valor por defecto reproduce la 10.
+    parser.add_argument("--curriculo-criterio", choices=["optimas", "senal"], default="optimas")
     parser.add_argument("--curriculo-alfa", type=float, default=0.2,
-                        help="peso del último paso en la media móvil de la tasa de óptimas de cada nivel")
+                        help="peso del último paso en la media móvil de cada nivel")
     parser.add_argument("--curriculo-mezcla", type=float, default=0.2,
                         help="fracción del lote que se reparte en forma uniforme entre los niveles")
+    parser.add_argument("--curriculo-calentamiento", type=int, default=0,
+                        help="primeros pasos con mezcla uniforme, para medir todos los niveles antes de ponderar")
     return parser.parse_args()
 
 
@@ -122,19 +127,26 @@ def problemas_del_paso(problemas: list[dict], paso: int, cantidad: int, semilla:
     return [p for n in niveles for p in azar.sample([p for p in problemas if p["nivel"] == n], cuantos[n])]
 
 
-def pesos_curriculo(metricas: list[dict], niveles: list[int], alfa: float, mezcla: float) -> dict[int, float]:
-    # Currículo por aprendibilidad (Foster y Foerster, 2025): un nivel con tasa de óptimas p recibe un peso
-    # proporcional a p(1 - p). Así se eligen más los niveles que el modelo resuelve "a veces", cuyos grupos
-    # tienen recompensas distintas y aportan gradiente, y menos los que siempre o nunca resuelve.
-    # p es una media móvil exponencial de la fracción de óptimas de cada nivel en los pasos anteriores; parte
-    # en 0,5, así que el primer paso es uniforme. `mezcla` reparte una parte del lote en forma uniforme: así
-    # ningún nivel deja de muestrearse y su p sigue al día.
-    tasa = {n: 0.5 for n in niveles}
+def pesos_curriculo(metricas: list[dict], niveles: list[int], alfa: float, mezcla: float,
+                    criterio: str = "optimas") -> dict[int, float]:
+    # Currículo por aprendibilidad: se eligen más los niveles cuyos grupos aportan gradiente. Cada nivel lleva una
+    # media móvil exponencial de una medida de los pasos anteriores, y su peso depende del criterio:
+    #   optimas (v1, Foster y Foerster, 2025): p es la fracción de óptimas, que parte en 0,5, y el peso es
+    #           p(1 - p). Supone recompensa binaria: con la recompensa graduada de este entorno subestima los niveles
+    #           difíciles, donde casi no hay óptimas pero sí respuestas válidas de distinta calidad.
+    #   senal   (v2): s es la fracción de grupos con recompensas distintas, que parte en 1 (todo nivel se supone útil
+    #           hasta medirlo), y el peso es s. Mide justo lo que da gradiente en Dr. GRPO: un grupo con recompensas
+    #           iguales tiene ventaja 0. Baja el peso de los niveles que el modelo ya resuelve siempre.
+    # `mezcla` reparte una parte del lote en forma uniforme: así ningún nivel deja de muestrearse y su medida
+    # sigue al día.
+    medida = {n: 0.5 if criterio == "optimas" else 1.0 for n in niveles}
     for fila in metricas:  # En orden de paso; las filas leídas del CSV al retomar traen texto
-        if str(fila["nivel"]) != "todos" and int(fila["nivel"]) in tasa:
+        if str(fila["nivel"]) != "todos" and int(fila["nivel"]) in medida:
             nivel = int(fila["nivel"])
-            tasa[nivel] += alfa * (float(fila["optimas"]) - tasa[nivel])
-    aprendibilidad = {n: p * (1 - p) for n, p in tasa.items()}
+            valor = (float(fila["optimas"]) if criterio == "optimas"
+                     else int(fila["grupos_con_senal"]) / int(fila["grupos"]))
+            medida[nivel] += alfa * (valor - medida[nivel])
+    aprendibilidad = {n: m * (1 - m) if criterio == "optimas" else m for n, m in medida.items()}
     total = sum(aprendibilidad.values())
     return {n: (1 - mezcla) * (a / total if total > 0 else 1 / len(niveles)) + mezcla / len(niveles)
             for n, a in aprendibilidad.items()}
@@ -434,8 +446,9 @@ def main() -> None:
         for grupo in optimizador.param_groups:
             grupo["lr"] = tasa
 
-        pesos = (pesos_curriculo(metricas, argumentos.niveles, argumentos.curriculo_alfa, argumentos.curriculo_mezcla)
-                 if argumentos.curriculo else None)
+        pesos = (pesos_curriculo(metricas, argumentos.niveles, argumentos.curriculo_alfa, argumentos.curriculo_mezcla,
+                                 argumentos.curriculo_criterio)
+                 if argumentos.curriculo and paso >= argumentos.curriculo_calentamiento else None)
         lote = problemas_del_paso(problemas, paso, argumentos.problemas, argumentos.semilla, pesos)
         prompts = [list(tokenizar_prompt(tokenizador, p["prompt"], razonar=True)["input_ids"]) for p in lote]
         respuestas = generar(modelo, prompts, argumentos, relleno, fin, dispositivo)

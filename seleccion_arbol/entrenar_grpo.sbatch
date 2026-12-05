@@ -9,6 +9,10 @@
 #   El mismo GRPO desde el modelo base, con currículo y 200 pasos: se compara con el checkpoint-200 de la 09.
 #   sbatch entrenar_grpo.sbatch --sin-sft --curriculo --salida resultados/10_grpo_ministral_base_curriculo \
 #       --niveles 2 3 4 5 6 --pasos 200 --tokens 3400 --lote-generacion 64 --micro-lote 2
+#   Currículo v2: pondera cada nivel por su fracción de grupos con señal, tras 10 pasos uniformes.
+#   sbatch entrenar_grpo.sbatch --sin-sft --curriculo --curriculo-criterio senal --curriculo-calentamiento 10 \
+#       --salida resultados/12_grpo_ministral_base_curriculo_v2 --niveles 2 3 4 5 6 --pasos 200 --tokens 3400 \
+#       --lote-generacion 64 --micro-lote 2
 # Los argumentos van a entrenar_grpo.py. Si el trabajo se corta, volver a enviarlo con la misma --salida retoma
 # desde el último checkpoint. Las recompensas de cada paso y nivel quedan en <salida>/metricas.csv y recompensas.csv.
 #SBATCH --job-name=grpo-ministral

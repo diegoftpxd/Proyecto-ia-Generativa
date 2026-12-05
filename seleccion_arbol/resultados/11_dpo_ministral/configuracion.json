@@ -1,0 +1,17 @@
+{
+  "modelo": "mistralai/Ministral-3-3B-Reasoning-2512",
+  "sft": null,
+  "datos": "datos/dpo_ministral.jsonl",
+  "salida": "resultados/11_dpo_ministral",
+  "epocas": 3,
+  "max_pasos": -1,
+  "beta": 0.1,
+  "tasa": 1e-05,
+  "calentamiento": 3,
+  "lote": 8,
+  "micro_lote": 2,
+  "largo_maximo": 6144,
+  "fraccion_validacion": 0.1,
+  "rango_lora": 64,
+  "semilla": 0
+}

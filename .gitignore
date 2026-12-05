@@ -21,3 +21,6 @@ ProyectoCurso-2026.md
 checkpoint-*/
 seleccion_arbol/slurm/logs/
 seleccion_arbol/datos/sft_solver_masivo.jsonl
+
+# Paquetes traídos del clúster: ya están extraídos en BaseLines/, resultados/ y datos/
+seleccion_arbol/resultados_dic.tgz

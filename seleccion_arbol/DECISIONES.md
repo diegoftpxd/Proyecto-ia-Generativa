@@ -138,6 +138,14 @@ En la primera prueba con Qwen 2B (1 de noviembre), 6 de las 7 respuestas inváli
 
 **Efecto.** Se mide comparando la corrida 10 con el paso 200 de la 09 (sección 9 del notebook).
 
+**Resultado del currículo v1 y corrección (v2).** La corrida 10 logró 345 óptimas de 640 en el test, contra 360 del paso 200 de la 09; la pérdida se concentró en los niveles 5 (42 contra 52) y 6 (7 contra 12). Las métricas de entrenamiento muestran por qué:
+
+- El criterio $p(1-p)$ supone una recompensa binaria. Aquí la recompensa es graduada: en el nivel 6 casi no hay óptimas ($p \approx 0{,}05$), pero el 100 % de sus grupos tiene señal, porque las respuestas válidas difieren en calidad. El currículo le dio a ese nivel un peso de solo 0,06 a 0,12 y lo vio la mitad de veces que la mezcla uniforme.
+- Al partir con $p = 0{,}5$, el primer bloque de 50 pasos gastó el 37 % de las respuestas en el nivel 2, que ya tenía 71 % de óptimas.
+- La mezcla uniforme ya tenía entre 70 % y 90 % de grupos con señal, así que el margen de mejora era menor de lo supuesto.
+
+El **currículo v2** (`--curriculo --curriculo-criterio senal --curriculo-calentamiento 10`, corrida 12) mide directamente lo que da gradiente: el peso de cada nivel es proporcional a $s$, la media móvil de su fracción de grupos con recompensas distintas. $s$ parte en 1 y los primeros 10 pasos son uniformes, para medir todos los niveles antes de ponderar. Se conservan la media móvil ($\alpha = 0{,}2$) y el 20 % de mezcla uniforme. Con las fracciones de señal del final de la corrida 09 (0,29; 0,54; 0,68; 0,90; 1,00 en los niveles 2 a 6), v2 daría pesos de 0,11; 0,17; 0,20; 0,25; 0,28: menos peso a los niveles resueltos sin abandonar los difíciles.
+
 ## 12. Detalles del gradiente en GRPO
 
 Cada uno evita un sesgo conocido. Todos están comentados en `entrenar_grpo.py`.
